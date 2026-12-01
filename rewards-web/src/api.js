@@ -70,6 +70,28 @@ export async function upload(path, file) {
   return data;
 }
 
+export async function uploadFiles(path, files) {
+  const body = new FormData();
+  Object.entries(files).forEach(([field, file]) => {
+    if (file) body.append(field, file, file.name);
+  });
+
+  const response = await fetch(`${BASE}${path}`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: csrf ? { 'x-csrf-token': csrf } : {},
+    body,
+  });
+  const data = await readResponse(response);
+
+  if (!response.ok) {
+    notifyExpiredSession(response);
+    throw new ApiError(data?.error || 'No se pudieron revisar los archivos', response.status, data);
+  }
+
+  return data;
+}
+
 export function clearApiSession() {
   csrf = '';
 }

@@ -11,14 +11,23 @@ La base es PostgreSQL independiente del CRM. Todas las tablas del módulo usan e
 | `rewards_orders` | Compra y metadatos comerciales | Orden única por temporada; enlaza todas sus butacas |
 | `rewards_programs` | Una fila por abono/butaca | Única por temporada + orden + zona + sección + asiento; conserva segmento, datos del titular y una excepción de elegibilidad opcional de lista cerrada |
 | `rewards_program_aliases` | Llaves históricas de acceso | Una llave anterior apunta de forma explícita a un solo programa vigente |
-| `rewards_games` | Calendario local | Fecha y secuencia únicas; estado programado, parcial o cerrado |
+| `rewards_games` | Calendario local | Secuencia única; conserva fecha programada y fecha real de juego, incluso si dos partidos se celebran el mismo día |
 | `rewards_imports` | Trazabilidad de archivos | SHA-256 único; evita importar dos veces el mismo archivo |
-| `rewards_attendance` | Asistencia conciliada | Única por programa + juego |
+| `rewards_doubleheader_imports` | Lote excepcional de doble cartelera | Pareja de archivos, juegos, hora de corte y resumen únicos por huella del lote |
+| `rewards_attendance` | Asistencia conciliada | Única por programa + juego; distingue escaneo directo de inferencia auditable de doble cartelera |
 | `rewards_catalog` | Hitos pares del 2 al 30 | Beneficio, tipo directo/sorteo y desplazamiento de entrega |
 | `rewards_deliveries` | Versiones de entrega, destinatarios y reversiones | Solo una entrega no revertida por programa + hito; cada versión conserva destinatario, fecha, actor e idempotencia |
 | `rewards_audit` | Bitácora interna | Registra importaciones, entregas y correcciones; no necesita vista pública |
 
 La identidad operativa no se deduplica por correo o teléfono porque un comprador puede controlar varias butacas y familiares pueden compartir datos de contacto.
+
+### Juegos reprogramados y doble cartelera
+
+`rewards_games.played_on` conserva la fecha originalmente programada y sigue siendo única para no volver ambiguos los procedimientos técnicos existentes. `actual_played_on` contiene la fecha real mostrada y usada para validar reportes; puede repetirse cuando dos juegos se celebran el mismo día. Para el 29 de noviembre de 2026, el juego 17 reprogramado y el juego 19 comparten `actual_played_on` sin perder su secuencia ni su identidad independiente.
+
+Una confirmación de doble cartelera crea dos filas normales en `rewards_imports` y una fila coordinadora en `rewards_doubleheader_imports`. Su `batch_key` se deriva de ambas huellas, los dos juegos y la hora de corte. La transacción completa es idempotente y no permite que uno de los partidos quede confirmado sin el otro.
+
+`rewards_attendance.attendance_basis` vale `scan` cuando existe evidencia directa y `doubleheader_inference` cuando la visita se deriva de la regla excepcional. `attendance_metadata` conserva, sin datos personales, lote, archivo fuente, partido, corte y regla aplicada. Si un corte posterior aporta un escaneo directo para una asistencia antes inferida, la fila se promueve a `scan`, conserva la hora conciliada más temprana y registra la nueva evidencia en sus metadatos.
 
 ### Historial de entregas
 

@@ -9,6 +9,7 @@
 - Una butaca puede sumar como máximo una asistencia por partido, aunque el archivo contenga escaneos repetidos.
 - Cuando existen varios escaneos de la misma butaca en un partido, se conserva el primero cronológicamente. Esto cubre el segundo control de acceso de la zona VIP sin duplicar la visita.
 - Boleto Móvil es la fuente autoritativa para orden, zona, sección y asiento. Las discrepancias del padrón se corrigen con trazabilidad y los cambios históricos se enlazan mediante aliases explícitos.
+- En la doble cartelera excepcional del 29 de noviembre, el juego 17 reprogramado y el juego 19 conservan identidades separadas. Toda butaca conciliada en el primer reporte cuenta en ambos; las que aparecen solo en el segundo cuentan en ambos si ingresaron antes de las 16:40 y únicamente en el segundo desde las 16:40. La inferencia queda marcada por butaca y no permite una tercera visita.
 
 | Serie como local | Fechas de 2026 |
 |---|---|

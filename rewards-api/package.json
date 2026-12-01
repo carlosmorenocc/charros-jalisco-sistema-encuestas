@@ -3,7 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "node --watch src/server.js",
     "prestart": "node scripts/apply-authoritative-order-correction.js && node scripts/apply-authoritative-program-section-correction.js && node scripts/apply-program-enrollment.js && node scripts/apply-attendance-correction.js && node scripts/apply-confirmed-attendance-correction.js",
@@ -19,6 +21,7 @@
     "express": "^5.1.0",
     "express-rate-limit": "^8.1.0",
     "helmet": "^8.1.0",
+    "multer": "^2.5.0",
     "pg": "^8.16.3"
   },
   "overrides": {

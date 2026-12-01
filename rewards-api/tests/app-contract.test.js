@@ -885,7 +885,7 @@ test('la confirmación se bloquea si una asistencia requiere revisión',async(t)
         assert.match(sql,/eligibility_exception/u);
         return { rowCount:0,rows:[] };
       }
-      if (sql.includes('SELECT played_on::text played_on')) {
+      if (sql.includes('SELECT actual_played_on::text played_on')) {
         return { rowCount:1,rows:[{ played_on:'2026-10-21' }] };
       }
       throw new Error(`Consulta inesperada: ${sql}`);
@@ -918,7 +918,7 @@ test('un corte posterior conserva en PostgreSQL el escaneo más temprano',async(
     async query(sql,params=[]) {
       transactionQueries.push({ sql,params });
       if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rowCount:null,rows:[] };
-      if (sql.includes('SELECT played_on::text played_on')) {
+      if (sql.includes('SELECT actual_played_on::text played_on')) {
         return { rowCount:1,rows:[{ played_on:'2026-10-21' }] };
       }
       if (sql.includes('INSERT INTO rewards_imports')) return { rowCount:1,rows:[{ id:'import-2' }] };
@@ -944,7 +944,7 @@ test('un corte posterior conserva en PostgreSQL el escaneo más temprano',async(
           id:'program-1',order_number:'123',zone:'VIP',section:'210',seat:'A-1',segment:'VIP'
         }] };
       }
-      if (sql.includes('SELECT played_on::text played_on')) {
+      if (sql.includes('SELECT actual_played_on::text played_on')) {
         return { rowCount:1,rows:[{ played_on:'2026-10-21' }] };
       }
       throw new Error(`Consulta inesperada: ${sql}`);
@@ -970,7 +970,7 @@ test('un corte posterior conserva en PostgreSQL el escaneo más temprano',async(
   assert.equal(result.summary.inserted,0);
   assert.equal(result.summary.alreadyCounted,1);
   assert.equal(result.summary.earlierScanUpdated,1);
-  const update = transactionQueries.find((call) => call.sql.includes('UPDATE rewards_attendance'));
+  const update = transactionQueries.find((call) => call.sql.includes('SET scanned_at=$3'));
   assert.equal(update.params[2],'2026-10-21T19:55:00-06:00');
   assert.match(update.sql,/scanned_at>\$3/);
   assert.equal(transactionQueries.at(-1).sql,'COMMIT');

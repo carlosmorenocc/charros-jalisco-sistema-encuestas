@@ -46,6 +46,22 @@ Los escaneos repetidos se agrupan por programa + partido, no por dispositivo ni 
 
 No se deben contar suites, compromisos, patrocinios, colaborador ni modalidades excluidas del padrón aprobado. Solo un administrador puede realizar ambas cargas y nunca se deben reutilizar credenciales, tablas o archivos del CRM.
 
+## Modo excepcional de doble cartelera
+
+El 29 de noviembre de 2026 se celebraron en el mismo día el juego 17 reprogramado y el juego 19. Para ese caso el administrador selecciona `Doble cartelera`, asigna cada XLSX a su juego y usa el corte de las `16:40`. La previsualización procesa ambos archivos con el mismo padrón, exclusiones, aliases y excepciones cerradas del flujo habitual, pero no escribe datos.
+
+La conciliación opera exclusivamente por `program_id` de la butaca; nunca por nombre, correo, teléfono o código de barras. Se aplican estas reglas:
+
+- toda butaca incluida en el reporte del primer partido recibe asistencia en ambos juegos;
+- una butaca que aparece solo en el segundo reporte y cuyo primer escaneo es anterior a las 16:40 recibe asistencia en ambos juegos;
+- una butaca que aparece solo en el segundo reporte a las 16:40 o después recibe asistencia únicamente en el segundo;
+- una butaca presente en ambos archivos nunca recibe una tercera asistencia;
+- cada reporte conserva su deduplicación interna y su escaneo más temprano por programa.
+
+El primer reporte puede contener fechas distintas por la contingencia de boletos reprogramados, pero debe incluir accesos de la fecha real de la doble cartelera. La interfaz muestra esas fechas como advertencia. El segundo reporte debe corresponder íntegramente al 29 de noviembre. Cualquier fila `Por revisar` en cualquiera de los dos archivos bloquea la confirmación.
+
+La confirmación vuelve a inspeccionar ambos XLSX y guarda las dos importaciones, las asistencias de ambos juegos y el lote coordinador en una sola transacción. La huella del lote incorpora los dos SHA-256, ambos juegos y la hora de corte; un reintento idéntico devuelve el resultado ya confirmado. Las visitas inferidas quedan marcadas individualmente en PostgreSQL con su lote, archivo fuente y regla. Si después aparece evidencia directa, se conserva la hora conciliada más temprana y la procedencia se promueve a escaneo confirmado.
+
 ## Alta excepcional y reconstrucción histórica
 
 Cuando la Dirección autorice una cortesía específica de giveaway o promoción institucional, el programa se incorpora mediante el prearranque de un solo uso descrito en `OPERATIONS.md`; no se reabre ni reemplaza el padrón. La reconstrucción histórica solo acepta asistencias respaldadas por una importación ya confirmada y por la pareja exacta de SHA-256 del archivo + fecha del partido. El procedimiento no infiere asistencias por nombre, correo o teléfono y la restricción programa + partido conserva la idempotencia.

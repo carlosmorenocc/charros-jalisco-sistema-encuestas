@@ -3,6 +3,7 @@ import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
+import multer from 'multer';
 import rateLimit,{ ipKeyGenerator } from 'express-rate-limit';
 import { digest, normalizeEmail, randomToken, verifyPassword, hashPassword } from './security.js';
 import { inspectWorkbook } from './workbook.js';
@@ -10,6 +11,7 @@ import { SEGMENTS, classifySegment, parseSegments } from './segments.js';
 import { transaction } from './db.js';
 import { validateRosterPayload } from './roster.js';
 import { persistRoster, previewRoster } from './roster-store.js';
+import { reconcileDoubleheader,validateDoubleheaderCutoff } from './doubleheader.js';
 
 const safeUser = (row) => ({
   id: row.id,
@@ -19,6 +21,20 @@ const safeUser = (row) => ({
   mustChangePassword: row.must_change_password
 });
 const httpError = (status,message) => Object.assign(new Error(message),{ status });
+const inspectionCounts = (result) => ({
+  included:result.included.length,
+  excluded:result.excluded.length,
+  review:result.review.length,
+  duplicates:result.duplicates.length
+});
+const inspectionSummary = (result) => ({
+  sourceRows:result.sourceRows,
+  totalRows:result.totalRows,
+  ignoredRows:result.ignoredRows,
+  ...inspectionCounts(result),
+  matchStrategies:result.matchStrategies,
+  observedDates:result.observedDates
+});
 const isUuid = (value) => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(value || ''));
 const parseMilestones = (value) => [...new Set(String(value || '')
   .split(',')
@@ -396,7 +412,8 @@ export function createApp({ pool, config }) {
   });
   app.get('/api/games',authenticate,async(_req,res) => {
     const result = await pool.query(`
-      SELECT id,played_on,display_name,sequence_number,report_status,data_cutoff_at
+      SELECT id,actual_played_on played_on,played_on scheduled_on,
+             display_name,sequence_number,report_status,data_cutoff_at
       FROM rewards_games
       ORDER BY sequence_number
     `);
@@ -437,7 +454,8 @@ export function createApp({ pool, config }) {
         ORDER BY p.zone,p.section,p.seat
       `,[result.rows[0].order_number,result.rows[0].season_code]);
       const attendance = await client.query(`
-        SELECT g.sequence_number,g.display_name,g.played_on,a.scanned_at
+        SELECT g.sequence_number,g.display_name,g.actual_played_on played_on,a.scanned_at,
+               a.attendance_basis,a.attendance_metadata
         FROM rewards_attendance a
         JOIN rewards_games g ON g.id=a.game_id
         WHERE a.program_id=$1
@@ -746,6 +764,25 @@ export function createApp({ pool, config }) {
     type:['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','application/octet-stream'],
     limit:'20mb'
   });
+  const doubleheaderFiles = multer({
+    storage:multer.memoryStorage(),
+    limits:{ fileSize:20 * 1024 * 1024,files:2,fields:0 },
+    fileFilter(_req,file,callback) {
+      const accepted = new Set([
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'application/octet-stream'
+      ]);
+      callback(accepted.has(file.mimetype) ? null : httpError(400,'Solo se admiten archivos XLSX'),accepted.has(file.mimetype));
+    }
+  }).fields([
+    { name:'firstFile',maxCount:1 },
+    { name:'secondFile',maxCount:1 }
+  ]);
+  const doubleheaderBody = (req,res,next) => doubleheaderFiles(req,res,(error) => {
+    if (!error) return next();
+    if (error.code === 'LIMIT_FILE_SIZE') return next(httpError(413,'Cada archivo debe pesar menos de 20 MB'));
+    return next(error.status ? error : httpError(400,'No se pudieron leer los dos archivos XLSX'));
+  });
   const inspectAccess = async(buffer) => {
     const [programs,aliases] = await Promise.all([
       pool.query(`
@@ -769,7 +806,7 @@ export function createApp({ pool, config }) {
     });
   };
   const validateAccessDate = async(result,gameId,client=pool) => {
-    const game = await client.query('SELECT played_on::text played_on FROM rewards_games WHERE id=$1',[gameId]);
+    const game = await client.query('SELECT actual_played_on::text played_on FROM rewards_games WHERE id=$1',[gameId]);
     if (!game.rowCount) throw httpError(400,'Partido no localizado');
     const mismatched = result.observedDates.filter((date) => date !== game.rows[0].played_on);
     if (mismatched.length) {
@@ -777,6 +814,339 @@ export function createApp({ pool, config }) {
     }
     return game.rows[0];
   };
+
+  const loadDoubleheaderGames = async(firstGameId,secondGameId,client=pool) => {
+    if (!firstGameId || !secondGameId || firstGameId === secondGameId) {
+      throw httpError(400,'Selecciona dos partidos distintos para la doble cartelera');
+    }
+    const games = await client.query(`
+      SELECT id,actual_played_on::text played_on,played_on::text scheduled_on,
+             display_name,sequence_number
+      FROM rewards_games
+      WHERE id=$1 OR id=$2
+    `,[firstGameId,secondGameId]);
+    const byId = new Map(games.rows.map((game) => [String(game.id),game]));
+    const firstGame = byId.get(String(firstGameId));
+    const secondGame = byId.get(String(secondGameId));
+    if (!firstGame || !secondGame) throw httpError(400,'No se localizaron los dos partidos seleccionados');
+    if (firstGame.played_on !== secondGame.played_on) {
+      throw httpError(400,'Los dos partidos deben corresponder a la misma fecha de doble cartelera');
+    }
+    if (Number(firstGame.sequence_number) >= Number(secondGame.sequence_number)) {
+      throw httpError(400,'El primer partido debe anteceder al segundo en el calendario');
+    }
+    return { firstGame,secondGame,playedOn:firstGame.played_on };
+  };
+
+  const validateDoubleheaderDates = (firstResult,secondResult,playedOn) => {
+    const secondMismatches = secondResult.observedDates.filter((date) => date !== playedOn);
+    if (secondMismatches.length) {
+      throw httpError(400,`La fecha del segundo reporte (${secondMismatches.join(', ')}) no corresponde a la doble cartelera (${playedOn})`);
+    }
+    if (!secondResult.observedDates.includes(playedOn)) {
+      throw httpError(400,'El segundo reporte no contiene accesos de la fecha seleccionada');
+    }
+    const firstMismatches = firstResult.observedDates.filter((date) => date !== playedOn);
+    const warnings = [];
+    if (firstMismatches.length) {
+      warnings.push(`El primer reporte incluye accesos con fecha distinta (${firstMismatches.join(', ')}); se conservaron por la contingencia de boletos reprogramados.`);
+    }
+    if (!firstResult.observedDates.includes(playedOn)) {
+      throw httpError(400,`El primer reporte no contiene accesos de la doble cartelera (${playedOn})`);
+    }
+    return warnings;
+  };
+
+  const doubleheaderFilePreview = (file,result) => ({
+    filename:String(file.originalname || 'reporte.xlsx').slice(0,200),
+    sha256:result.sha256,
+    sourceRows:result.sourceRows,
+    totalRows:result.totalRows,
+    ignoredRows:result.ignoredRows,
+    observedDates:result.observedDates,
+    matchStrategies:result.matchStrategies,
+    counts:inspectionCounts(result),
+    review:result.review.slice(0,100),
+    excluded:result.excluded.slice(0,100),
+    duplicates:result.duplicates.slice(0,100)
+  });
+
+  const inspectDoubleheader = async(req,client=pool) => {
+    const firstFile = req.files?.firstFile?.[0];
+    const secondFile = req.files?.secondFile?.[0];
+    if (!firstFile || !secondFile) throw httpError(400,'Selecciona los dos reportes XLSX de la doble cartelera');
+    const firstGameId = String(req.query.firstGameId || '');
+    const secondGameId = String(req.query.secondGameId || '');
+    let cutoff;
+    try { cutoff = validateDoubleheaderCutoff(req.query.cutoff || '16:40'); }
+    catch (error) { throw httpError(400,error.message); }
+    const games = await loadDoubleheaderGames(firstGameId,secondGameId,client);
+    let firstResult,secondResult,reconciliation;
+    try {
+      [firstResult,secondResult] = await Promise.all([
+        inspectAccess(firstFile.buffer),
+        inspectAccess(secondFile.buffer)
+      ]);
+      reconciliation = reconcileDoubleheader({ firstResult,secondResult,cutoff });
+    } catch (error) {
+      throw error.status ? error : httpError(400,error.message || 'No se pudieron conciliar los reportes');
+    }
+    if (firstResult.sha256 === secondResult.sha256) {
+      throw httpError(400,'Los reportes del primer y segundo partido deben ser archivos distintos');
+    }
+    const warnings = validateDoubleheaderDates(firstResult,secondResult,games.playedOn);
+    const review = firstResult.review.length + secondResult.review.length;
+    return {
+      firstFile,secondFile,firstResult,secondResult,reconciliation,games,cutoff,warnings,
+      preview:{
+        mode:'doubleheader',
+        rule:{ cutoff,beforeCutoff:'both_games',atOrAfterCutoff:'second_game_only' },
+        games:{ first:games.firstGame,second:games.secondGame,playedOn:games.playedOn },
+        files:{
+          first:doubleheaderFilePreview(firstFile,firstResult),
+          second:doubleheaderFilePreview(secondFile,secondResult)
+        },
+        summary:{ ...reconciliation.summary,review },
+        warnings
+      }
+    };
+  };
+
+  const promoteInferredAttendance = (client,{
+    programId,gameId,importId,scannedAt,sourceMetadata
+  }) => client.query(`
+    UPDATE rewards_attendance
+    SET attendance_basis='scan',
+        attendance_metadata=attendance_metadata || $3::jsonb
+    WHERE program_id=$1
+      AND game_id=$2
+      AND attendance_basis='doubleheader_inference'
+    RETURNING id
+  `,[
+    programId,gameId,JSON.stringify({
+      directEvidence:{ importId,scannedAt,...sourceMetadata }
+    })
+  ]);
+
+  const persistDoubleheaderGame = async(client,{ assignments,gameId,gameRole,importIds,batchKey,cutoff }) => {
+    let inserted = 0;
+    let inferredInserted = 0;
+    let inferencePromoted = 0;
+    let earlierScanUpdated = 0;
+    for (const row of assignments) {
+      const importId = row.source === 'first_report' ? importIds.first : importIds.second;
+      const inferenceRule = !row.inferred
+        ? 'reported_scan'
+        : gameRole === 'first_game'
+          ? 'second_report_before_cutoff'
+          : row.source === 'first_report'
+            ? 'first_report_stay'
+            : 'second_report_before_cutoff_stay';
+      const attendanceBasis = row.inferred ? 'doubleheader_inference' : 'scan';
+      const attendanceMetadata = {
+        mode:'doubleheader',batchKey,source:row.source,gameRole,
+        rule:inferenceRule,cutoff
+      };
+      const attendance = await client.query(`
+        INSERT INTO rewards_attendance(
+          program_id,game_id,first_import_id,scanned_at,barcode,
+          attendance_basis,attendance_metadata
+        )
+        VALUES($1,$2,$3,$4,$5,$6,$7)
+        ON CONFLICT(program_id,game_id) DO NOTHING
+        RETURNING id
+      `,[
+        row.programId,gameId,importId,row.scannedAt,row.barcode,
+        attendanceBasis,JSON.stringify(attendanceMetadata)
+      ]);
+      inserted += attendance.rowCount;
+      if (attendance.rowCount && row.inferred) inferredInserted += 1;
+      if (!attendance.rowCount && !row.inferred) {
+        const promoted = await promoteInferredAttendance(client,{
+          programId:row.programId,gameId,importId,scannedAt:row.scannedAt,
+          sourceMetadata:{ mode:'doubleheader',batchKey,source:row.source,gameRole }
+        });
+        inferencePromoted += promoted.rowCount;
+        const earlierScan = await client.query(`
+          UPDATE rewards_attendance
+          SET scanned_at=$3,
+              barcode=COALESCE(NULLIF($4,''),barcode)
+          WHERE program_id=$1 AND game_id=$2 AND scanned_at>$3
+          RETURNING id
+        `,[row.programId,gameId,row.scannedAt,row.barcode]);
+        earlierScanUpdated += earlierScan.rowCount;
+      }
+    }
+    return {
+      expected:assignments.length,
+      inserted,
+      inferredInserted,
+      inferencePromoted,
+      alreadyCounted:assignments.length - inserted,
+      earlierScanUpdated
+    };
+  };
+
+  const updateImportedGame = (client,gameId,reportStatus) => client.query(`
+    UPDATE rewards_games
+    SET report_status=CASE
+          WHEN report_status='closed' OR $2='closed' THEN 'closed'
+          ELSE 'partial'
+        END,
+        data_cutoff_at=COALESCE((
+          SELECT max(scanned_at)
+          FROM rewards_attendance
+          WHERE game_id=$1
+        ),data_cutoff_at)
+    WHERE id=$1
+  `,[gameId,reportStatus]);
+
+  app.post('/api/admin/imports/doubleheader/preview',authenticate,csrf,admin,doubleheaderBody,async(req,res) => {
+    const result = await inspectDoubleheader(req);
+    res.json(result.preview);
+  });
+
+  app.post('/api/admin/imports/doubleheader/confirm',authenticate,csrf,admin,doubleheaderBody,async(req,res) => {
+    const reportStatus = String(req.query.reportStatus || '');
+    if (!['partial','closed'].includes(reportStatus)) {
+      return res.status(400).json({ error:'Confirma el tipo de corte de la doble cartelera' });
+    }
+    const inspected = await inspectDoubleheader(req);
+    const review = inspected.firstResult.review.length + inspected.secondResult.review.length;
+    if (review) {
+      throw httpError(409,`No se puede confirmar: ${review} fila(s) requieren revisi\u00f3n`);
+    }
+    const { firstGameId,secondGameId } = req.query;
+    const batchKey = crypto.createHash('sha256').update(JSON.stringify({
+      firstSha256:inspected.firstResult.sha256,
+      secondSha256:inspected.secondResult.sha256,
+      firstGameId,
+      secondGameId,
+      cutoff:inspected.cutoff
+    })).digest('hex');
+
+    const persisted = await transaction(pool,async(client) => {
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[batchKey]);
+      const existing = await client.query(`
+        SELECT summary
+        FROM rewards_doubleheader_imports
+        WHERE batch_key=$1
+      `,[batchKey]);
+      if (existing.rowCount) {
+        return { ...existing.rows[0].summary,alreadyConfirmed:true };
+      }
+
+      const games = await loadDoubleheaderGames(String(firstGameId),String(secondGameId),client);
+      validateDoubleheaderDates(inspected.firstResult,inspected.secondResult,games.playedOn);
+      const conflicting = await client.query(`
+        SELECT sha256
+        FROM rewards_imports
+        WHERE sha256=$1 OR sha256=$2
+      `,[inspected.firstResult.sha256,inspected.secondResult.sha256]);
+      if (conflicting.rowCount) {
+        throw httpError(409,'Uno de los archivos ya forma parte de otra importaci\u00f3n');
+      }
+
+      const firstBaseSummary = {
+        ...inspectionSummary(inspected.firstResult),
+        mode:'doubleheader',role:'first_report',batchKey
+      };
+      const secondBaseSummary = {
+        ...inspectionSummary(inspected.secondResult),
+        mode:'doubleheader',role:'second_report',batchKey
+      };
+      const firstImport = await client.query(`
+        INSERT INTO rewards_imports(kind,sha256,original_filename,game_id,report_status,summary,imported_by)
+        VALUES('access',$1,$2,$3,$4,$5,$6)
+        ON CONFLICT(sha256) DO NOTHING
+        RETURNING id
+      `,[
+        inspected.firstResult.sha256,
+        String(inspected.firstFile.originalname || 'primer-reporte.xlsx').slice(0,200),
+        firstGameId,
+        reportStatus,
+        JSON.stringify(firstBaseSummary),
+        req.user.id
+      ]);
+      if (!firstImport.rowCount) throw httpError(409,'El reporte del primer partido ya fue importado');
+      const secondImport = await client.query(`
+        INSERT INTO rewards_imports(kind,sha256,original_filename,game_id,report_status,summary,imported_by)
+        VALUES('access',$1,$2,$3,$4,$5,$6)
+        ON CONFLICT(sha256) DO NOTHING
+        RETURNING id
+      `,[
+        inspected.secondResult.sha256,
+        String(inspected.secondFile.originalname || 'segundo-reporte.xlsx').slice(0,200),
+        secondGameId,
+        reportStatus,
+        JSON.stringify(secondBaseSummary),
+        req.user.id
+      ]);
+      if (!secondImport.rowCount) throw httpError(409,'El reporte del segundo partido ya fue importado');
+
+      const importIds = { first:firstImport.rows[0].id,second:secondImport.rows[0].id };
+      const firstPersistence = await persistDoubleheaderGame(client,{
+        assignments:inspected.reconciliation.assignments.firstGame,
+        gameId:firstGameId,
+        gameRole:'first_game',importIds,batchKey,cutoff:inspected.cutoff
+      });
+      const secondPersistence = await persistDoubleheaderGame(client,{
+        assignments:inspected.reconciliation.assignments.secondGame,
+        gameId:secondGameId,
+        gameRole:'second_game',importIds,batchKey,cutoff:inspected.cutoff
+      });
+      await updateImportedGame(client,firstGameId,reportStatus);
+      await updateImportedGame(client,secondGameId,reportStatus);
+
+      const persistedSummary = {
+        ...inspected.reconciliation.summary,
+        review:0,
+        firstGame:firstPersistence,
+        secondGame:secondPersistence,
+        firstSha256:inspected.firstResult.sha256,
+        secondSha256:inspected.secondResult.sha256,
+        cutoff:inspected.cutoff,
+        warnings:inspected.warnings,
+        alreadyConfirmed:false
+      };
+      await client.query('UPDATE rewards_imports SET summary=$1 WHERE id=$2',[
+        JSON.stringify({ ...firstBaseSummary,doubleheader:persistedSummary }),
+        firstImport.rows[0].id
+      ]);
+      await client.query('UPDATE rewards_imports SET summary=$1 WHERE id=$2',[
+        JSON.stringify({ ...secondBaseSummary,doubleheader:persistedSummary }),
+        secondImport.rows[0].id
+      ]);
+      const batch = await client.query(`
+        INSERT INTO rewards_doubleheader_imports(
+          batch_key,first_import_id,second_import_id,first_game_id,second_game_id,
+          cutoff_time,summary,imported_by
+        ) VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+        RETURNING id
+      `,[
+        batchKey,firstImport.rows[0].id,secondImport.rows[0].id,
+        firstGameId,secondGameId,`${inspected.cutoff}:00`,
+        JSON.stringify(persistedSummary),req.user.id
+      ]);
+      await client.query(`
+        INSERT INTO rewards_audit(actor_id,action,entity_type,entity_id,metadata)
+        VALUES($1,'import.doubleheader_confirmed','doubleheader_import',$2,$3)
+      `,[
+        req.user.id,batch.rows[0].id,
+        JSON.stringify({
+          batchKey,firstGameId,secondGameId,cutoff:inspected.cutoff,
+          firstSha256:inspected.firstResult.sha256,
+          secondSha256:inspected.secondResult.sha256,
+          summary:inspected.reconciliation.summary,
+          warnings:inspected.warnings
+        })
+      ]);
+      return persistedSummary;
+    });
+    res.status(persisted.alreadyConfirmed ? 200 : 201).json({
+      ok:true,mode:'doubleheader',batchKey,summary:persisted
+    });
+  });
 
   app.post('/api/admin/imports/preview',authenticate,csrf,admin,workbookBody,async(req,res) => {
     const kind = String(req.query.kind || '');
@@ -836,6 +1206,7 @@ export function createApp({ pool, config }) {
 
       let insertedCount = 0;
       let earlierScanUpdatedCount = 0;
+      let inferencePromotedCount = 0;
       await validateAccessDate(result,gameId,client);
       for (const row of result.included) {
         const attendance = await client.query(`
@@ -846,6 +1217,11 @@ export function createApp({ pool, config }) {
         `,[row.programId,gameId,imported.rows[0].id,row.scannedAt,row.barcode]);
         insertedCount += attendance.rowCount;
         if (!attendance.rowCount) {
+          const promoted = await promoteInferredAttendance(client,{
+            programId:row.programId,gameId,importId:imported.rows[0].id,
+            scannedAt:row.scannedAt,sourceMetadata:{ mode:'standard_import' }
+          });
+          inferencePromotedCount += promoted.rowCount;
           const earlierScan = await client.query(`
             UPDATE rewards_attendance
             SET scanned_at=$3,
@@ -874,7 +1250,8 @@ export function createApp({ pool, config }) {
         ...baseSummary,
         inserted:insertedCount,
         alreadyCounted:result.included.length - insertedCount,
-        earlierScanUpdated:earlierScanUpdatedCount
+        earlierScanUpdated:earlierScanUpdatedCount,
+        inferencePromoted:inferencePromotedCount
       };
       await client.query('UPDATE rewards_imports SET summary=$1 WHERE id=$2',[JSON.stringify(persistedSummary),imported.rows[0].id]);
       await client.query(`

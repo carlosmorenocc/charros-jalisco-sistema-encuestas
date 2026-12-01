@@ -405,10 +405,10 @@ async function resolveHistoricalImports(client,config) {
   for (const attendance of config.historicalAttendance) {
     const result = await guardedQuery(client,'DB_HISTORY_IMPORT_READ_FAILED',`
       /* program-enrollment:history-import */
-      SELECT i.id import_id,i.game_id,g.played_on::text played_on
+      SELECT i.id import_id,i.game_id,g.actual_played_on::text played_on
       FROM rewards_imports i
       JOIN rewards_games g ON g.id=i.game_id
-      WHERE i.kind='access' AND i.sha256=$1 AND g.played_on=$2::date
+      WHERE i.kind='access' AND i.sha256=$1 AND g.actual_played_on=$2::date
       FOR UPDATE OF i,g
     `,[attendance.importSha256,attendance.gamePlayedOn]);
     if (result.rowCount !== 1) fail('HISTORY_IMPORT_MISMATCH');
