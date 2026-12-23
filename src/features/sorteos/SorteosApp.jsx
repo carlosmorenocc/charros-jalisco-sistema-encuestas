@@ -1016,7 +1016,7 @@ export default function SorteosApp() {
               role="dialog"
               aria-modal="true"
               aria-labelledby="result-kind winner-title"
-              aria-describedby="result-number result-method"
+              aria-describedby={latestIsRecognition ? 'result-method' : 'result-number result-method'}
             >
               <Confetti />
               <div className={styles.winnerCard}>
@@ -1039,14 +1039,14 @@ export default function SorteosApp() {
                 </div>
                 <p>{prize || 'Sorteo Oficial Charros'}</p>
                 <div className={styles.winnerMeta}>
-                  <span id="result-number">
-                    {latestIsRecognition ? 'Reconocimiento' : 'Sorteo'} #{history.length}
-                  </span>
-                  <span id="result-method">
-                    {latestIsRecognition
-                      ? 'Selección administrativa · No aleatoria'
-                      : 'Selección aleatoria verificada'}
-                  </span>
+                  {latestIsRecognition ? (
+                    <span id="result-method">Reconocimiento especial</span>
+                  ) : (
+                    <>
+                      <span id="result-number">Sorteo #{history.length}</span>
+                      <span id="result-method">Selección aleatoria verificada</span>
+                    </>
+                  )}
                 </div>
                 <div className={styles.winnerActions}>
                   <button type="button" className={styles.primaryButton} onClick={continueDrawing}>

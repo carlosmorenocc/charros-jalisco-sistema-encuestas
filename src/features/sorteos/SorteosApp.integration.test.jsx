@@ -149,8 +149,12 @@ describe('SorteosApp: flujo de sorteo y restablecimiento', () => {
     let resultDialog = screen.getByRole('dialog', { name: /Bruno/ })
     expect(within(resultDialog).getByText(/Reconocimiento por participaci.n/))
       .toBeInTheDocument()
-    expect(within(resultDialog).getByText(/Selecci.n administrativa . No aleatoria/))
+    expect(within(resultDialog).getByText('Reconocimiento especial'))
       .toBeInTheDocument()
+    expect(within(resultDialog).queryByText(/Reconocimiento #/))
+      .not.toBeInTheDocument()
+    expect(within(resultDialog).queryByText(/Selecci.n administrativa . No aleatoria/))
+      .not.toBeInTheDocument()
     expect(within(resultDialog).queryByText(/ganador/i)).not.toBeInTheDocument()
     expect(secureRandomIndex).not.toHaveBeenCalled()
 
