@@ -1,10 +1,16 @@
-const AUDIT_VERSION = 'charros-sorteos-v1'
+const AUDIT_VERSION = 'charros-sorteos-v2'
+
+export const SELECTION_METHODS = Object.freeze({
+  secureRandom: 'secure-random',
+  administrativeRecognition: 'administrative-recognition'
+})
 
 function canonicalRoster(participants) {
   return participants
     .map((participant) => [
       String(participant.id ?? '').normalize('NFC'),
       String(participant.name ?? '').normalize('NFC'),
+      String(participant.email ?? '').trim().toLocaleLowerCase('es-MX').normalize('NFC'),
       String(participant.ticket ?? '').normalize('NFC'),
       Number(participant.rowNumber ?? 0)
     ].join('\u001f'))
@@ -33,9 +39,15 @@ export function createDrawRecord({
   participantCount,
   prize,
   drawNumber,
+  selectionMethod = SELECTION_METHODS.secureRandom,
+  rosterParticipantId = '',
+  recognitionRosterHash = '',
   drawnAt = new Date().toISOString()
 }) {
   if (!winner) throw new Error('Se necesita un ganador para registrar el sorteo.')
+  if (!Object.values(SELECTION_METHODS).includes(selectionMethod)) {
+    throw new RangeError('El método de selección no es válido.')
+  }
 
   return {
     version: AUDIT_VERSION,
@@ -44,6 +56,9 @@ export function createDrawRecord({
     prize: String(prize || 'Sorteo Oficial Charros').trim(),
     participantCount,
     rosterHash,
+    selectionMethod,
+    rosterParticipantId: String(rosterParticipantId || ''),
+    recognitionRosterHash: String(recognitionRosterHash || ''),
     winner: {
       id: String(winner.id ?? ''),
       name: String(winner.name ?? ''),
@@ -73,6 +88,10 @@ export function exportWinnerHistoryCsv(records) {
     'id_boleto',
     'fila_origen',
     'participantes_elegibles',
+    'metodo_seleccion',
+    'id_participante_padron',
+    'coincide_padron',
+    'hash_reconocimientos',
     'hash_padron',
     'version_algoritmo'
   ]
@@ -86,6 +105,10 @@ export function exportWinnerHistoryCsv(records) {
     record.winner?.ticket,
     record.winner?.rowNumber,
     record.participantCount,
+    record.selectionMethod || SELECTION_METHODS.secureRandom,
+    record.rosterParticipantId,
+    record.rosterParticipantId ? 'si' : 'no',
+    record.recognitionRosterHash,
     record.rosterHash,
     record.version
   ].map(csvCell).join(','))

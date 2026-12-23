@@ -11,8 +11,10 @@ import { secureRandomIndex } from './lib/secureRandom'
 import {
   createDrawRecord,
   exportWinnerHistoryCsv,
-  hashRoster
+  hashRoster,
+  SELECTION_METHODS
 } from './lib/audit'
+import { resolveRecognitions } from './lib/recognitions'
 
 const SPIN_DURATION_MS = 7000
 const REDUCED_SPIN_DURATION_MS = 900
@@ -110,6 +112,7 @@ function Confetti() {
 export default function SorteosApp() {
   const pageRef = useRef(null)
   const fileInputRef = useRef(null)
+  const recognitionInputRef = useRef(null)
   const winnerTitleRef = useRef(null)
   const spinLockRef = useRef(false)
   const reducedMotion = useReducedMotion()
@@ -118,6 +121,11 @@ export default function SorteosApp() {
   const [excludedIds, setExcludedIds] = useState(() => new Set())
   const [history, setHistory] = useState([])
   const [fileDetails, setFileDetails] = useState(null)
+  const [recognitions, setRecognitions] = useState([])
+  const [recognitionIndex, setRecognitionIndex] = useState(0)
+  const [recognitionFileDetails, setRecognitionFileDetails] = useState(null)
+  const [recognitionHash, setRecognitionHash] = useState('')
+  const [recognitionError, setRecognitionError] = useState('')
   const [rosterHash, setRosterHash] = useState('')
   const [warnings, setWarnings] = useState([])
   const [error, setError] = useState('')
@@ -127,6 +135,7 @@ export default function SorteosApp() {
   const [rotation, setRotation] = useState(0)
   const [spinDuration, setSpinDuration] = useState(SPIN_DURATION_MS)
   const [winner, setWinner] = useState(null)
+  const [selectionInProgress, setSelectionInProgress] = useState(null)
   const [soundEnabled, setSoundEnabled] = useState(true)
   const [presentationMode, setPresentationMode] = useState(false)
   const [dragActive, setDragActive] = useState(false)
@@ -135,6 +144,21 @@ export default function SorteosApp() {
   const eligibleParticipants = useMemo(
     () => participants.filter((participant) => !excludedIds.has(participant.id)),
     [participants, excludedIds]
+  )
+
+  const resolvedRecognitions = useMemo(
+    () => resolveRecognitions(recognitions, participants),
+    [recognitions, participants]
+  )
+  const pendingRecognitionCount = Math.max(0, resolvedRecognitions.length - recognitionIndex)
+  const nextRecognition = resolvedRecognitions[recognitionIndex] || null
+  const latestRecord = history.at(-1) || null
+  const latestIsRecognition = (
+    latestRecord?.selectionMethod === SELECTION_METHODS.administrativeRecognition
+  )
+  const isRecognitionFlow = (
+    selectionInProgress === SELECTION_METHODS.administrativeRecognition ||
+    (status === 'winner' && latestIsRecognition)
   )
 
   const isBusy = status === 'loading' || status === 'countdown' || status === 'spinning'
@@ -165,20 +189,29 @@ export default function SorteosApp() {
     setExcludedIds(new Set())
     setHistory([])
     setFileDetails(null)
+    setRecognitions([])
+    setRecognitionIndex(0)
+    setRecognitionFileDetails(null)
+    setRecognitionHash('')
+    setRecognitionError('')
     setRosterHash('')
     setWarnings([])
     setError('')
     setStatus('empty')
     setWinner(null)
+    setSelectionInProgress(null)
     setLiveMessage('Carga una base para comenzar.')
     if (fileInputRef.current) fileInputRef.current.value = ''
+    if (recognitionInputRef.current) recognitionInputRef.current.value = ''
   }
 
   function resetParticipants() {
     if (isBusy || participants.length === 0) return
     setExcludedIds(new Set())
     setHistory([])
+    setRecognitionIndex(0)
     setWinner(null)
+    setSelectionInProgress(null)
     setCountdown(null)
     setError('')
     setStatus('ready')
@@ -192,11 +225,13 @@ export default function SorteosApp() {
     setParticipants(nextParticipants)
     setExcludedIds(new Set())
     setHistory([])
+    setRecognitionIndex(0)
     setFileDetails(details)
     setRosterHash(nextHash)
     setWarnings(nextWarnings)
     setError('')
     setWinner(null)
+    setSelectionInProgress(null)
     setStatus('ready')
     setLiveMessage(`${formatNumber(nextParticipants.length)} participantes verificados.`)
   }
@@ -238,6 +273,66 @@ export default function SorteosApp() {
     }
   }
 
+  async function processRecognitionFile(file) {
+    if (!file || isBusy) return
+    setRecognitionError('')
+    setStatus('loading')
+    setLiveMessage('Validando la lista de reconocimientos administrativos.')
+
+    try {
+      if (!file.name.toLocaleLowerCase('es-MX').endsWith('.csv')) {
+        throw new Error('Selecciona un archivo de reconocimientos con extensión .csv.')
+      }
+      if (file.size > MAX_FILE_SIZE_BYTES) {
+        throw new Error('El archivo de reconocimientos supera el máximo permitido de 2 MB.')
+      }
+
+      const text = await file.text()
+      const result = parseParticipantCsv(text)
+      const nextHash = await hashRoster(result.participants)
+      setRecognitions(result.participants)
+      setRecognitionIndex(0)
+      setRecognitionFileDetails({
+        name: file.name,
+        size: file.size,
+        stats: result.stats
+      })
+      setRecognitionHash(nextHash)
+      setExcludedIds(new Set())
+      setHistory([])
+      setWinner(null)
+      setSelectionInProgress(null)
+      setStatus(participants.length ? 'ready' : 'empty')
+      setLiveMessage(
+        `${formatNumber(result.participants.length)} reconocimientos administrativos preparados.`
+      )
+    } catch (fileError) {
+      setRecognitions([])
+      setRecognitionIndex(0)
+      setRecognitionFileDetails(null)
+      setRecognitionHash('')
+      setStatus(participants.length ? 'ready' : 'empty')
+      setRecognitionError(fileError?.message || 'No fue posible leer los reconocimientos.')
+      setLiveMessage('La lista de reconocimientos no pudo validarse.')
+    }
+  }
+
+  function clearRecognitions() {
+    if (isBusy) return
+    setRecognitions([])
+    setRecognitionIndex(0)
+    setRecognitionFileDetails(null)
+    setRecognitionHash('')
+    setRecognitionError('')
+    setExcludedIds(new Set())
+    setHistory([])
+    setWinner(null)
+    setSelectionInProgress(null)
+    setStatus(participants.length ? 'ready' : 'empty')
+    if (recognitionInputRef.current) recognitionInputRef.current.value = ''
+    setLiveMessage('La lista de reconocimientos fue retirada.')
+  }
+
   async function loadDemo() {
     if (isBusy) return
     setStatus('loading')
@@ -277,12 +372,25 @@ export default function SorteosApp() {
     downloadText(`\uFEFF${sample}\r\n`, 'plantilla-participantes-charros.csv', 'text/csv;charset=utf-8')
   }
 
+  function downloadRecognitionSample() {
+    const sample = [
+      'id_participante,nombre,correo',
+      'R-0001,Reconocimiento Uno,reconocimiento1@example.com',
+      'R-0002,Reconocimiento Dos,reconocimiento2@example.com'
+    ].join('\r\n')
+    downloadText(
+      `\uFEFF${sample}\r\n`,
+      'plantilla-reconocimientos-charros.csv',
+      'text/csv;charset=utf-8'
+    )
+  }
+
   function exportHistory() {
     if (!history.length) return
     const date = new Date().toISOString().slice(0, 10)
     downloadText(
       exportWinnerHistoryCsv(history),
-      `ganadores-charros-${date}.csv`,
+      `resultados-charros-${date}.csv`,
       'text/csv;charset=utf-8'
     )
   }
@@ -294,10 +402,12 @@ export default function SorteosApp() {
       JSON.stringify({
         exportedAt: new Date().toISOString(),
         rosterHash,
+        recognitionRosterHash: recognitionHash,
         rules: {
           opportunity: 'one-per-person',
           repeatWinners: false,
-          selection: 'web-crypto-rejection-sampling'
+          randomSelection: 'web-crypto-rejection-sampling',
+          administrativeRecognition: 'declared-list-in-upload-order-not-random'
         },
         draws: history
       }, null, 2),
@@ -319,11 +429,88 @@ export default function SorteosApp() {
     await pageRef.current?.requestFullscreen?.().catch(() => undefined)
   }
 
+  async function runRecognition() {
+    if (spinLockRef.current || isBusy || !nextRecognition || participants.length === 0) return
+    spinLockRef.current = true
+    setRecognitionError('')
+    setWinner(null)
+    setSelectionInProgress(SELECTION_METHODS.administrativeRecognition)
+
+    try {
+      const duration = reducedMotion ? REDUCED_SPIN_DURATION_MS : SPIN_DURATION_MS
+      setSpinDuration(duration)
+      setStatus('countdown')
+      setLiveMessage('El reconocimiento por participación está por presentarse.')
+
+      for (let value = 3; value >= 1; value -= 1) {
+        setCountdown(value)
+        playTone(soundEnabled, 380 + (3 - value) * 90, 0.1)
+        await wait(reducedMotion ? 180 : 650)
+      }
+
+      setCountdown(null)
+      setStatus('spinning')
+      setLiveMessage('Presentando reconocimiento por participación. Selección administrativa.')
+      playTone(soundEnabled, 220, 0.22)
+
+      await wait(50)
+      const animationIndex = recognitionIndex
+      const turns = 10 + (animationIndex % 5)
+      const targetOffset = (animationIndex * 137.508) % 360
+      setRotation((current) => current + turns * 360 + (360 - targetOffset))
+      await wait(duration)
+
+      const record = createDrawRecord({
+        winner: nextRecognition,
+        rosterHash,
+        recognitionRosterHash: recognitionHash,
+        participantCount: participants.length,
+        prize,
+        drawNumber: history.length + 1,
+        selectionMethod: SELECTION_METHODS.administrativeRecognition,
+        rosterParticipantId: nextRecognition.rosterParticipantId
+      })
+
+      setHistory((current) => [...current, record])
+      if (nextRecognition.rosterParticipantId) {
+        setExcludedIds((current) => {
+          const next = new Set(current)
+          next.add(nextRecognition.rosterParticipantId)
+          return next
+        })
+      }
+      setRecognitionIndex((current) => current + 1)
+      setWinner(nextRecognition)
+      setStatus('winner')
+      setLiveMessage(
+        `Reconocimiento por participación presentado a ${nextRecognition.name}. ` +
+        'Selección administrativa, no aleatoria.'
+      )
+      playTone(soundEnabled, 660, 0.22, 0.055)
+      window.setTimeout(() => playTone(soundEnabled, 880, 0.35, 0.05), 180)
+    } catch (recognitionFailure) {
+      setSelectionInProgress(null)
+      setStatus(participants.length ? 'ready' : 'empty')
+      setRecognitionError(
+        recognitionFailure?.message || 'No fue posible presentar el reconocimiento.'
+      )
+      setLiveMessage('El reconocimiento no pudo presentarse.')
+    } finally {
+      spinLockRef.current = false
+    }
+  }
+
   async function runDraw() {
-    if (spinLockRef.current || isBusy || eligibleParticipants.length === 0) return
+    if (
+      spinLockRef.current ||
+      isBusy ||
+      pendingRecognitionCount > 0 ||
+      eligibleParticipants.length === 0
+    ) return
     spinLockRef.current = true
     setError('')
     setWinner(null)
+    setSelectionInProgress(SELECTION_METHODS.secureRandom)
 
     try {
       const winningIndex = secureRandomIndex(eligibleParticipants.length)
@@ -355,7 +542,8 @@ export default function SorteosApp() {
         rosterHash,
         participantCount: eligibleParticipants.length,
         prize,
-        drawNumber: history.length + 1
+        drawNumber: history.length + 1,
+        selectionMethod: SELECTION_METHODS.secureRandom
       })
 
       setHistory((current) => [...current, record])
@@ -372,6 +560,7 @@ export default function SorteosApp() {
       playTone(soundEnabled, 660, 0.22, 0.055)
       window.setTimeout(() => playTone(soundEnabled, 880, 0.35, 0.05), 180)
     } catch (drawError) {
+      setSelectionInProgress(null)
       setStatus(participants.length ? 'ready' : 'empty')
       setError(drawError?.message || 'No fue posible completar el sorteo.')
       setLiveMessage('El sorteo no pudo completarse.')
@@ -382,19 +571,32 @@ export default function SorteosApp() {
 
   function continueDrawing() {
     setWinner(null)
-    setStatus(eligibleParticipants.length ? 'ready' : 'finished')
+    setSelectionInProgress(null)
+    setStatus(
+      pendingRecognitionCount > 0 || eligibleParticipants.length ? 'ready' : 'finished'
+    )
     setLiveMessage(
-      eligibleParticipants.length
+      pendingRecognitionCount > 0
+        ? `${formatNumber(pendingRecognitionCount)} reconocimiento(s) pendiente(s).`
+        : eligibleParticipants.length
         ? `${formatNumber(eligibleParticipants.length)} participantes continúan elegibles.`
         : 'Todos los participantes disponibles ya ganaron.'
     )
   }
 
   const wheelButtonLabel = isBusy
-    ? 'Sorteo en curso'
-    : eligibleParticipants.length
+    ? (isRecognitionFlow ? 'Reconocimiento en curso' : 'Sorteo en curso')
+    : pendingRecognitionCount > 0
+      ? 'Presentar siguiente reconocimiento'
+      : eligibleParticipants.length
       ? 'Iniciar sorteo'
       : 'Carga una base'
+  const runPrimaryAction = pendingRecognitionCount > 0 ? runRecognition : runDraw
+  const primaryActionDisabled = (
+    isBusy ||
+    participants.length === 0 ||
+    (pendingRecognitionCount === 0 && eligibleParticipants.length === 0)
+  )
 
   return (
     <div
@@ -533,8 +735,87 @@ export default function SorteosApp() {
             <div className={styles.sectionHeading}>
               <span className={styles.stepNumber}>02</span>
               <div>
+                <p>Lista declarada opcional</p>
+                <h2>Reconocimientos</h2>
+              </div>
+            </div>
+
+            <div className={styles.recognitionNotice}>
+              <strong>Selección administrativa · No aleatoria</strong>
+              <span>
+                Se presentan en el orden del CSV. Las coincidencias con el padrón
+                se retiran del sorteo posterior.
+              </span>
+            </div>
+
+            <input
+              ref={recognitionInputRef}
+              className={styles.visuallyHidden}
+              type="file"
+              accept=".csv,text/csv"
+              onChange={(event) => processRecognitionFile(event.target.files?.[0])}
+              disabled={isBusy}
+            />
+
+            <div className={styles.secondaryActions}>
+              <button
+                type="button"
+                onClick={() => recognitionInputRef.current?.click()}
+                disabled={isBusy}
+              >
+                Cargar reconocimientos
+              </button>
+              <button type="button" onClick={downloadRecognitionSample}>
+                Descargar plantilla
+              </button>
+            </div>
+
+            {recognitionError && (
+              <div className={styles.errorMessage} role="alert">
+                <strong>No pudimos cargar los reconocimientos</strong>
+                <span>{recognitionError}</span>
+              </div>
+            )}
+
+            {recognitionFileDetails && (
+              <div className={styles.fileCard}>
+                <div>
+                  <span className={styles.fileCheck} aria-hidden="true">✓</span>
+                  <div>
+                    <strong>{recognitionFileDetails.name}</strong>
+                    <small>
+                      {formatNumber(resolvedRecognitions.length)} únicos ·{' '}
+                      {formatNumber(
+                        resolvedRecognitions.filter(({ isInRoster }) => isInRoster).length
+                      )} en padrón
+                    </small>
+                  </div>
+                </div>
+                <button type="button" onClick={clearRecognitions} disabled={isBusy}>
+                  Quitar
+                </button>
+              </div>
+            )}
+
+            {resolvedRecognitions.length > 0 && (
+              <div className={styles.recognitionSummary}>
+                <strong>{formatNumber(pendingRecognitionCount)} pendientes</strong>
+                <span>
+                  {formatNumber(recognitionIndex)} presentados ·{' '}
+                  {formatNumber(
+                    resolvedRecognitions.filter(({ isInRoster }) => !isInRoster).length
+                  )} externos al padrón
+                </span>
+              </div>
+            )}
+          </section>
+
+          <section className={styles.panelSection}>
+            <div className={styles.sectionHeading}>
+              <span className={styles.stepNumber}>03</span>
+              <div>
                 <p>Configuración</p>
-                <h2>Premio y sorteo</h2>
+                <h2>Presentaci&oacute;n y sorteo</h2>
               </div>
             </div>
 
@@ -548,14 +829,32 @@ export default function SorteosApp() {
               />
             </label>
 
+            {pendingRecognitionCount > 0 && (
+              <button
+                type="button"
+                className={styles.recognitionButton}
+                onClick={runRecognition}
+                disabled={isBusy || participants.length === 0}
+              >
+                <span aria-hidden="true">◆</span>
+                {isBusy && isRecognitionFlow
+                  ? 'Presentando reconocimiento…'
+                  : `Presentar siguiente reconocimiento (${pendingRecognitionCount})`}
+              </button>
+            )}
+
             <button
               type="button"
               className={styles.primaryButton}
               onClick={runDraw}
-              disabled={isBusy || eligibleParticipants.length === 0}
+              disabled={
+                isBusy ||
+                pendingRecognitionCount > 0 ||
+                eligibleParticipants.length === 0
+              }
             >
               <span aria-hidden="true">★</span>
-              {isBusy ? 'Sorteo en curso…' : 'Iniciar sorteo'}
+              {isBusy && !isRecognitionFlow ? 'Sorteo en curso…' : 'Iniciar sorteo aleatorio'}
             </button>
 
             {participants.length > 0 && (
@@ -571,7 +870,8 @@ export default function SorteosApp() {
             )}
 
             <p className={styles.ruleNote}>
-              Una oportunidad por persona. Cada ganador se retira automáticamente.
+              Los reconocimientos son administrativos y se identifican expresamente.
+              El sorteo posterior conserva una oportunidad aleatoria por persona.
               {participants.length > 0 && (
                 <span> Restablecer conserva el CSV y devuelve el conteo completo.</span>
               )}
@@ -583,7 +883,7 @@ export default function SorteosApp() {
               <div className={styles.historyHeading}>
                 <div>
                   <p>Sesión actual</p>
-                  <h2>Ganadores</h2>
+                  <h2>Resultados</h2>
                 </div>
                 <span>{history.length}</span>
               </div>
@@ -594,14 +894,18 @@ export default function SorteosApp() {
                     <span>{record.drawNumber}</span>
                     <div>
                       <strong>{record.winner.name}</strong>
-                      <small>{record.prize}</small>
+                      <small>
+                        {record.selectionMethod === SELECTION_METHODS.administrativeRecognition
+                          ? 'Reconocimiento administrativo · No aleatorio'
+                          : 'Ganador por sorteo aleatorio'}
+                      </small>
                     </div>
                   </li>
                 ))}
               </ol>
 
               <div className={styles.exportActions}>
-                <button type="button" onClick={exportHistory}>Exportar ganadores</button>
+                <button type="button" onClick={exportHistory}>Exportar resultados</button>
                 <button type="button" onClick={exportAuditJson}>Exportar auditoría</button>
               </div>
             </section>
@@ -620,10 +924,24 @@ export default function SorteosApp() {
               value={formatNumber(participants.length)}
             />
             <div className={styles.prizeBoard}>
-              <span>Premio en juego</span>
+              <span>
+                {pendingRecognitionCount > 0 ? 'Reconocimiento preparado' : 'Premio en juego'}
+              </span>
               <strong>{prize || 'Sorteo Oficial Charros'}</strong>
             </div>
           </div>
+
+          {resolvedRecognitions.length > 0 && (
+            <div
+              className={`${styles.selectionBanner} ${
+                pendingRecognitionCount > 0 ? styles.selectionBannerAdministrative : ''
+              }`}
+            >
+              {pendingRecognitionCount > 0
+                ? 'Reconocimientos por participación · Selección administrativa · No aleatoria'
+                : 'Reconocimientos concluidos · Sorteo aleatorio habilitado'}
+            </div>
+          )}
 
           <div className={styles.wheelScene}>
             <div className={styles.pointer} aria-hidden="true">
@@ -646,19 +964,25 @@ export default function SorteosApp() {
               <button
                 type="button"
                 className={styles.wheelHub}
-                onClick={runDraw}
-                disabled={isBusy || eligibleParticipants.length === 0}
+                onClick={runPrimaryAction}
+                disabled={primaryActionDisabled}
                 aria-label={wheelButtonLabel}
               >
                 <img src={logo} alt="" />
-                <span>{isBusy ? 'GIRANDO' : 'GIRAR'}</span>
+                <span>
+                  {isBusy
+                    ? 'GIRANDO'
+                    : pendingRecognitionCount > 0
+                      ? 'PRESENTAR'
+                      : 'GIRAR'}
+                </span>
               </button>
             </div>
 
             {status === 'countdown' && (
               <div className={styles.countdown} aria-hidden="true">
                 <span>{countdown}</span>
-                <small>Prepárense</small>
+                <small>{isRecognitionFlow ? 'Reconocimiento' : 'Prepárense'}</small>
               </div>
             )}
           </div>
@@ -666,7 +990,9 @@ export default function SorteosApp() {
           <div className={styles.securityStrip}>
             <span aria-hidden="true">◆</span>
             <p>
-              Selección segura · Sin repeticiones · Datos procesados en este dispositivo
+              {pendingRecognitionCount > 0 || isRecognitionFlow
+                ? 'Lista declarada · Selección administrativa · No aleatoria'
+                : 'Selección aleatoria segura · Sin repeticiones · Procesamiento local'}
             </p>
             {rosterHash && <code title={rosterHash}>Huella {rosterHash.slice(0, 10)}…</code>}
           </div>
@@ -675,18 +1001,30 @@ export default function SorteosApp() {
             <button
               type="button"
               className={styles.presentationSpin}
-              onClick={runDraw}
-              disabled={eligibleParticipants.length === 0}
+              onClick={runPrimaryAction}
+              disabled={primaryActionDisabled}
             >
-              Iniciar sorteo
+              {pendingRecognitionCount > 0
+                ? 'Presentar reconocimiento'
+                : 'Iniciar sorteo aleatorio'}
             </button>
           )}
 
           {winner && (
-            <div className={styles.winnerOverlay} role="dialog" aria-modal="true" aria-labelledby="winner-title">
+            <div
+              className={styles.winnerOverlay}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="result-kind winner-title"
+              aria-describedby="result-number result-method"
+            >
               <Confetti />
               <div className={styles.winnerCard}>
-                <span className={styles.winnerEyebrow}>¡Tenemos ganador!</span>
+                <span id="result-kind" className={styles.winnerEyebrow}>
+                  {latestIsRecognition
+                    ? 'Reconocimiento por participación'
+                    : '¡Tenemos ganador!'}
+                </span>
                 <div className={styles.winnerLogo}>
                   <img src={logo} alt="" />
                 </div>
@@ -694,17 +1032,29 @@ export default function SorteosApp() {
                   {winner.name}
                 </h2>
                 <div className={styles.winnerContact}>
-                  <span>Correo del ganador</span>
+                  <span>
+                    {latestIsRecognition ? 'Contacto del reconocimiento' : 'Correo del ganador'}
+                  </span>
                   <strong>{winner.email || 'Correo no disponible en la base'}</strong>
                 </div>
                 <p>{prize || 'Sorteo Oficial Charros'}</p>
                 <div className={styles.winnerMeta}>
-                  <span>Sorteo #{history.length}</span>
-                  <span>Participación verificada</span>
+                  <span id="result-number">
+                    {latestIsRecognition ? 'Reconocimiento' : 'Sorteo'} #{history.length}
+                  </span>
+                  <span id="result-method">
+                    {latestIsRecognition
+                      ? 'Selección administrativa · No aleatoria'
+                      : 'Selección aleatoria verificada'}
+                  </span>
                 </div>
                 <div className={styles.winnerActions}>
                   <button type="button" className={styles.primaryButton} onClick={continueDrawing}>
-                    Continuar con el siguiente
+                    {latestIsRecognition && pendingRecognitionCount > 0
+                      ? 'Continuar con el siguiente reconocimiento'
+                      : latestIsRecognition
+                        ? 'Continuar al sorteo aleatorio'
+                        : 'Continuar con el siguiente'}
                   </button>
                   <button type="button" onClick={exportHistory}>Exportar resultado</button>
                 </div>
