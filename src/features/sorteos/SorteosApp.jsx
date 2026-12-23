@@ -1053,7 +1053,7 @@ export default function SorteosApp() {
                     {latestIsRecognition && pendingRecognitionCount > 0
                       ? 'Continuar con el siguiente reconocimiento'
                       : latestIsRecognition
-                        ? 'Continuar al sorteo aleatorio'
+                        ? 'Continuar con el siguiente'
                         : 'Continuar con el siguiente'}
                   </button>
                   <button type="button" onClick={exportHistory}>Exportar resultado</button>

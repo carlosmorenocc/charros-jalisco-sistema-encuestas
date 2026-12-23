@@ -170,7 +170,7 @@ describe('SorteosApp: flujo de sorteo y restablecimiento', () => {
     expect(within(stage).getByText('Participantes').previousElementSibling)
       .toHaveTextContent('3')
 
-    fireEvent.click(screen.getByRole('button', { name: 'Continuar al sorteo aleatorio' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Continuar con el siguiente' }))
     fireEvent.click(screen.getByRole('button', { name: 'Iniciar sorteo aleatorio' }))
     expect(secureRandomIndex).toHaveBeenCalledTimes(1)
     expect(screen.getByText(/Sorteo en curso/)).toBeInTheDocument()
